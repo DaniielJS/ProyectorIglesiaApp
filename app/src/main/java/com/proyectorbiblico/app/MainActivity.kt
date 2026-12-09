@@ -22,6 +22,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import com.proyectorbiblico.app.components.*
@@ -48,7 +49,7 @@ data class DownloadState(
 
 class MainActivity : ComponentActivity() {
 
-    private var selectedFolderUri: Uri? = null
+    private var selectedFolderUri by mutableStateOf<Uri?>(null)
     private var onArchivosLeidos: ((List<ArchivoMultimedia>) -> Unit)? = null
 
     private val folderPickerLauncher =
@@ -99,6 +100,8 @@ class MainActivity : ComponentActivity() {
                 val downloadStates = remember { mutableStateListOf<DownloadState>() }
                 var trigger by remember { mutableStateOf(0) }
                 var selectedTab by remember { mutableStateOf(TabSeccion.VISUALES) }
+                var sincronizandoCultos by remember { mutableStateOf(false) }
+                val coroutineScope = rememberCoroutineScope()
 
                 Surface(
                     color = MaterialTheme.colorScheme.background
@@ -190,21 +193,63 @@ class MainActivity : ComponentActivity() {
                                         modifier = Modifier.height(8.dp)
                                     )
 
-                                    AppButton(
-                                        onClick = {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        AppButton(
+                                            onClick = {
+                                                abrirSelectorDeCarpeta {
+                                                    archivos.clear()
+                                                    archivos.addAll(it)
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Seleccionar Carpeta Multimedia")
+                                        }
 
-                                            abrirSelectorDeCarpeta {
-
-                                                archivos.clear()
-
-                                                archivos.addAll(it)
+                                        AppButton(
+                                            onClick = {
+                                                selectedFolderUri?.let { uri ->
+                                                    sincronizandoCultos = true
+                                                    coroutineScope.launch {
+                                                        try {
+                                                            val archivosActualizados = withContext(Dispatchers.IO) {
+                                                                listarArchivosEnCarpeta(uri)
+                                                            }
+                                                            archivos.clear()
+                                                            archivos.addAll(archivosActualizados)
+                                                            Toast.makeText(
+                                                                this@MainActivity,
+                                                                "Cultos sincronizados",
+                                                                Toast.LENGTH_SHORT
+                                                            ).show()
+                                                        } catch (e: Exception) {
+                                                            Toast.makeText(
+                                                                this@MainActivity,
+                                                                "No se pudo sincronizar los cultos",
+                                                                Toast.LENGTH_SHORT
+                                                            ).show()
+                                                        } finally {
+                                                            sincronizandoCultos = false
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            enabled = esCarpetaCultos(selectedFolderUri) && !sincronizandoCultos,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            if (sincronizandoCultos) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(20.dp),
+                                                    strokeWidth = 2.dp,
+                                                    color = Color.White
+                                                )
+                                            } else {
+                                                Text("Sincronizar Cultos")
                                             }
                                         }
-                                    ) {
-
-                                        Text(
-                                            "Seleccionar Carpeta Multimedia"
-                                        )
                                     }
 
                                     Spacer(
@@ -420,6 +465,24 @@ class MainActivity : ComponentActivity() {
         this.onArchivosLeidos = onArchivosLeidos
 
         folderPickerLauncher.launch(null)
+    }
+
+    private fun esCarpetaCultos(uri: Uri?): Boolean {
+        if (uri == null) return false
+
+        val nombreCarpeta = DocumentFile.fromTreeUri(this, uri)?.name
+            ?.trim()
+            ?.equals("cultos", ignoreCase = true) == true
+
+        val ruta = Uri.decode(uri.toString())
+            .replace('\\', '/')
+            .trimEnd('/')
+            .lowercase()
+
+        val esDcimCultos = ruta.endsWith("/dcim/cultos") ||
+            ruta.endsWith("dcim/cultos")
+
+        return nombreCarpeta && esDcimCultos
     }
 
     private fun listarArchivosEnCarpeta(
