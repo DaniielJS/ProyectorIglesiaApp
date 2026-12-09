@@ -10,7 +10,7 @@ import java.util.Random
 
 object ImagenService {
 
-    private const val SERPAPI_KEY = "--"
+    private const val SERPAPI_KEY = com.proyectorbiblico.app.BuildConfig.SERPAPI_KEY
 
     private fun getRandomImages(count: Int): List<ImagenBusqueda> {
         val random = Random()

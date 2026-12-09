@@ -1,10 +1,15 @@
 package com.proyectorbiblico.app
 
 import MyAppTheme
+import android.Manifest
+import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.MediaStore
+import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -34,7 +39,7 @@ import java.net.URL
 
 data class DownloadState(
     val id: String,
-    val fileName: String,
+    var fileName: String,
     var progress: Float = 0f,
     var status: String = "Descargando...",
     var isCompleted: Boolean = false,
@@ -73,6 +78,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
 
         super.onCreate(savedInstanceState)
+
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)
+        ) {
+            requestPermissions(
+                arrayOf(
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ),
+                1001
+            )
+        }
 
         setContent {
 
@@ -420,7 +437,8 @@ class MainActivity : ComponentActivity() {
                 it.name?.endsWith(".jpg", true) == true ||
                         it.name?.endsWith(".png", true) == true ||
                         it.name?.endsWith(".jpeg", true) == true ||
-                        it.name?.endsWith(".gif", true) == true -> {
+                        it.name?.endsWith(".gif", true) == true ||
+                        it.name?.endsWith(".webp", true) == true -> {
                     TipoArchivo.IMAGEN
                 }
 
@@ -496,6 +514,81 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun detectarFormatoImagen(cabecera: ByteArray): String? {
+        if (cabecera.size >= 3 &&
+            cabecera[0] == 0xFF.toByte() &&
+            cabecera[1] == 0xD8.toByte() &&
+            cabecera[2] == 0xFF.toByte()
+        ) return "jpg"
+
+        if (cabecera.size >= 8 &&
+            cabecera[0] == 0x89.toByte() && cabecera[1] == 0x50.toByte() &&
+            cabecera[2] == 0x4E.toByte() && cabecera[3] == 0x47.toByte()
+        ) return "png"
+
+        if (cabecera.size >= 6) {
+            val gif = String(cabecera, 0, 6, Charsets.US_ASCII)
+            if (gif == "GIF87a" || gif == "GIF89a") return "gif"
+        }
+
+        if (cabecera.size >= 12 &&
+            cabecera[0] == 0x52.toByte() && cabecera[1] == 0x49.toByte() &&
+            cabecera[2] == 0x46.toByte() && cabecera[3] == 0x46.toByte() &&
+            cabecera[8] == 0x57.toByte() && cabecera[9] == 0x45.toByte() &&
+            cabecera[10] == 0x42.toByte() && cabecera[11] == 0x50.toByte()
+        ) return "webp"
+
+        return null
+    }
+
+    private fun guardarImagenEnGaleria(temp: File, formato: String): String {
+        val nombre = "imagen_${System.currentTimeMillis()}.$formato"
+        val mimeType = when (formato) {
+            "jpg" -> "image/jpeg"
+            "png" -> "image/png"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            else -> "application/octet-stream"
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val valores = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, nombre)
+                put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/cultos")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, valores)
+                ?: throw IllegalStateException("Android no permitió crear la imagen")
+
+            contentResolver.openOutputStream(uri)?.use { output ->
+                temp.inputStream().use { input -> input.copyTo(output) }
+            } ?: throw IllegalStateException("No se pudo abrir la imagen para escribir")
+
+            valores.clear()
+            valores.put(MediaStore.Images.Media.IS_PENDING, 0)
+            contentResolver.update(uri, valores, null, null)
+        } else {
+            val carpeta = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+                "cultos"
+            )
+            if (!carpeta.exists() && !carpeta.mkdirs()) {
+                throw IllegalStateException("No se pudo crear la carpeta de imágenes")
+            }
+
+            val destino = File(carpeta, nombre)
+            if (!temp.renameTo(destino)) {
+                temp.copyTo(destino, overwrite = true)
+                temp.delete()
+            }
+        }
+
+        temp.delete()
+        return nombre
+    }
+
     private fun descargarImagen(
         imagen: ImagenBusqueda,
         downloadStates: MutableList<DownloadState>
@@ -508,95 +601,88 @@ class MainActivity : ComponentActivity() {
 
         coroutineScope.launch {
 
+            var file: File? = null
+
             try {
 
-                val fileName =
-                    "${imagen.titulo.replace(Regex("[^a-zA-Z0-9]"), "_")}.jpg"
+                file = File(cacheDir, "imagen_descarga_${System.currentTimeMillis()}.tmp")
 
-                val id = imagen.url // usar url como id único
-
+                val id = imagen.url
                 val state = DownloadState(
                     id = id,
-                    fileName = fileName
+                    fileName = file!!.name
                 )
-
                 downloadStates.add(state)
-
-                val cultosDir = File(
-                    Environment.getExternalStoragePublicDirectory(
-                        Environment.DIRECTORY_DCIM
-                    ),
-                    "cultos"
-                )
-
-                if (!cultosDir.exists()) {
-
-                    cultosDir.mkdirs()
-                }
-
-                val file = File(
-                    cultosDir,
-                    fileName
-                )
 
                 val startTime = System.currentTimeMillis()
 
                 withContext(Dispatchers.IO) {
-
                     val url = URL(imagen.url)
+                    val connection = url.openConnection() as HttpURLConnection
+                    connection.instanceFollowRedirects = true
+                    connection.requestMethod = "GET"
+                    connection.connectTimeout = 15000
+                    connection.readTimeout = 30000
+                    connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) ProyectorIglesiaApp")
+                    connection.setRequestProperty("Accept", "image/*")
 
-                    val connection =
-                        url.openConnection() as HttpURLConnection
-
-                    connection.doInput = true
-
-                    connection.connect()
+                    val responseCode = connection.responseCode
+                    if (responseCode !in 200..299) {
+                        throw IllegalStateException("El servidor respondió HTTP $responseCode")
+                    }
 
                     val contentLength = connection.contentLength
-
                     state.hasContentLength = contentLength > 0
 
-                    val input = connection.inputStream
+                    val cabecera = ByteArray(12)
+                    var cabeceraLeida = 0
 
-                    val output = FileOutputStream(file)
+                    connection.inputStream.use { input ->
+                        FileOutputStream(file!!).use { output ->
+                            val buffer = ByteArray(8192)
+                            var bytesRead: Int
+                            var totalBytesRead = 0L
 
-                    val buffer = ByteArray(8192)
+                            while (input.read(buffer).also { bytesRead = it } != -1) {
+                                output.write(buffer, 0, bytesRead)
 
-                    var bytesRead: Int
+                                val pendientes = minOf(bytesRead, cabecera.size - cabeceraLeida)
+                                if (pendientes > 0) {
+                                    System.arraycopy(buffer, 0, cabecera, cabeceraLeida, pendientes)
+                                    cabeceraLeida += pendientes
+                                }
 
-                    var totalBytesRead = 0L
+                                totalBytesRead += bytesRead
 
-                    while (input.read(buffer).also { bytesRead = it } != -1) {
+                                val elapsed = System.currentTimeMillis() - startTime
+                                if (elapsed > 0) {
+                                    val speedKBps = (totalBytesRead / 1024.0) / (elapsed / 1000.0)
+                                    state.status = "Descargando... ${speedKBps.toInt()} KB/s"
+                                }
 
-                        output.write(buffer, 0, bytesRead)
+                                if (contentLength > 0) {
+                                    state.progress = totalBytesRead.toFloat() / contentLength.toFloat()
+                                }
+                            }
 
-                        totalBytesRead += bytesRead
-
-                        val elapsed = System.currentTimeMillis() - startTime
-
-                        if (elapsed > 0) {
-
-                            val speedKBps = (totalBytesRead / 1024.0) / (elapsed / 1000.0)
-
-                            state.status = "Descargando... ${speedKBps.toInt()} KB/s"
-
-                        }
-
-                        if (contentLength > 0) {
-
-                            state.progress = totalBytesRead.toFloat() / contentLength.toFloat()
-
+                            if (totalBytesRead == 0L) {
+                                throw IllegalStateException("El servidor devolvió una imagen vacía")
+                            }
                         }
                     }
 
-                    output.close()
+                    val formato = detectarFormatoImagen(cabecera.copyOf(cabeceraLeida))
+                        ?: throw IllegalStateException("La respuesta no contiene una imagen válida")
 
-                    input.close()
+                    val nombreGuardado = guardarImagenEnGaleria(file!!, formato)
+                    file = null
+                    state.fileName = nombreGuardado
                 }
 
                 state.isCompleted = true
-
                 state.status = "Completado"
+
+                val fileName = file!!.name
 
                 // Remover después de 5 segundos
                 kotlinx.coroutines.delay(5000)
@@ -609,6 +695,9 @@ class MainActivity : ComponentActivity() {
                 ).show()
 
             } catch (e: Exception) {
+
+                file?.delete()
+                downloadStates.removeAll { it.id == imagen.url }
 
                 Toast.makeText(
                     this@MainActivity,
