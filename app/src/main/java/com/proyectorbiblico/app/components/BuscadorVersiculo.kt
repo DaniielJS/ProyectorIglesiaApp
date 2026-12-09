@@ -41,6 +41,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import java.text.Normalizer
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -69,6 +71,7 @@ fun BuscadorVersiculo(buscadorVM: BuscadorViewModel = viewModel()) {
     var expandirVersiculo by remember { mutableStateOf(true) }
     var expandirBusquedaLibre by remember { mutableStateOf(false) }
     var apiError by remember { mutableStateOf("") }
+    var totalResultadosBusqueda by remember { mutableStateOf(0) }
 
     var seccion1 by rememberSaveable { mutableStateOf<HistorialItem?>(null) }
     var seccion2 by rememberSaveable { mutableStateOf<HistorialItem?>(null) }
@@ -221,55 +224,139 @@ fun BuscadorVersiculo(buscadorVM: BuscadorViewModel = viewModel()) {
 
     suspend fun buscarLibreLocal(query: String): List<HistorialItem> {
         return withContext(Dispatchers.IO) {
-            val words = query.trim().split("\\s+".toRegex()).filter { it.isNotBlank() }
-            val results = mutableListOf<HistorialItem>()
-            val lowerQuery = query.lowercase()
+            fun normalizar(texto: String): String {
+                val sinAcentos = Normalizer.normalize(texto, Normalizer.Form.NFD)
+                    .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+                    .lowercase(Locale.ROOT)
+                return sinAcentos.replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+            }
 
-            // For complete phrase: find 2 verses
-            var phraseCount = 0
-            val allBooks = librosDisponibles.map { it.abrev }
-            for (book in allBooks) {
-                if (phraseCount >= 2) break
+            val phrase = normalizar(query)
+            val stopWords = setOf(
+                "el", "la", "los", "las", "un", "una", "unos", "unas",
+                "de", "del", "al", "y", "o", "e", "en", "a", "que", "con",
+                "por", "para", "sin", "sobre", "se", "su", "sus", "como",
+                "no", "ni", "me", "mi", "lo", "le", "les", "es", "fue"
+            )
+            val terms = phrase.split("\\s+".toRegex())
+                .filter { it.length >= 2 && it !in stopWords }
+                .distinct()
+            if (terms.isEmpty()) return@withContext emptyList()
+
+            val canonicalBooks = listOf(
+                "genesis", "exodo", "levitico", "numeros", "deuteronomio", "josue", "jueces", "rut",
+                "1samuel", "2samuel", "1reyes", "2reyes", "1cronicas", "2cronicas", "esdras",
+                "nehemias", "ester", "job", "salmos", "proverbios", "eclesiastes", "cantares",
+                "isaias", "jeremias", "lamentaciones", "ezequiel", "daniel", "oseas", "joel",
+                "amos", "abdias", "jonas", "miqueas", "nahum", "habacuc", "sofonias", "hageo",
+                "zacarias", "malaquias", "mateo", "marcos", "lucas", "juan", "hechos", "romanos",
+                "1corintios", "2corintios", "galatas", "efesios", "filipenses", "colosenses",
+                "1tesalonicenses", "2tesalonicenses", "1timoteo", "2timoteo", "tito", "filemon",
+                "hebreos", "santiago", "1pedro", "2pedro", "1juan", "2juan", "3juan", "judas", "apocalipsis"
+            )
+
+            val available = librosDisponibles.map { it.abrev }.toHashSet()
+            val allBooks = canonicalBooks.filter { it in available } +
+                librosDisponibles.map { it.abrev }.filter { it !in canonicalBooks }
+
+            data class RankedVerse(
+                val item: HistorialItem,
+                val score: Int,
+                val bookIndex: Int,
+                val chapter: Int,
+                val verse: Int
+            )
+
+            val matches = mutableListOf<RankedVerse>()
+
+            for ((bookIndex, book) in allBooks.withIndex()) {
                 val libroData = librosEnMemoria.getOrPut(book) {
                     val json = context.assets.open("bible/$book.json").bufferedReader().use { it.readText() }
                     Json.decodeFromString<Map<String, Map<String, String>>>(json)
                 }
+
                 for ((chapter, verses) in libroData) {
-                    if (phraseCount >= 2) break
-                    for ((verseNum, text) in verses) {
-                        if (text.lowercase().contains(lowerQuery) && phraseCount < 2) {
-                            val ref = "${formatNombreLibro(book)} $chapter:$verseNum"
-                            results.add(HistorialItem(ref, text, isFromSearch = true))
-                            phraseCount++
+                    val chapterNumber = chapter.toIntOrNull() ?: 0
+                    val normalizedChapter = normalizar(verses.values.joinToString(" "))
+
+                    fun raizInfleccion(palabra: String): String {
+                        var raiz = palabra
+                        val sufijos = listOf("mente", "ciones", "cion", "ados", "adas", "idos", "idas", "eros", "eras", "es", "s", "a", "o")
+                        for (sufijo in sufijos) {
+                            if (raiz.length - sufijo.length >= 4 && raiz.endsWith(sufijo)) {
+                                raiz = raiz.removeSuffix(sufijo)
+                                break
+                            }
                         }
+                        return raiz
+                    }
+
+                    fun coincide(word: String, term: String): Boolean {
+                        if (word == term) return true
+                        if (term.length >= 5 && word.length >= 5) {
+                            val raizWord = raizInfleccion(word)
+                            val raizTerm = raizInfleccion(term)
+                            if (raizWord == raizTerm) return true
+                            if (raizWord.length >= 4 && raizTerm.length >= 4 &&
+                                raizWord.take(4) == raizTerm.take(4)
+                            ) return true
+                        }
+                        return false
+                    }
+
+                    val chapterTerms = terms.count { term ->
+                        normalizedChapter.split("\\s+".toRegex()).any { word -> coincide(word, term) }
+                    }
+
+                    for ((verseNum, text) in verses) {
+                        val verseNumber = verseNum.toIntOrNull() ?: 0
+                        val normalizedText = normalizar(text)
+                        val textWords = normalizedText.split("\\s+".toRegex()).filter { it.isNotEmpty() }
+
+                        var score = 0
+                        if (normalizedText.contains(phrase)) score += 100
+
+                        var matchedTerms = 0
+                        for (term in terms) {
+                            val containsTerm = textWords.any { word -> coincide(word, term) }
+                            if (containsTerm) {
+                                matchedTerms++
+                                score += 30
+                            } else if (normalizedText.contains(term)) {
+                                matchedTerms++
+                                score += 15
+                            }
+                        }
+
+                        if (matchedTerms == terms.size) score += 100
+                        if (chapterTerms == terms.size) score += 60
+                        else if (chapterTerms >= 2) score += chapterTerms * 12
+
+                        val requiredContextMatches = terms.size
+                        val isRelevant = matchedTerms == terms.size ||
+                            (terms.size >= 2 && chapterTerms == requiredContextMatches && matchedTerms >= 1)
+                        if (!isRelevant) continue
+
+                        val ref = "${formatNombreLibro(book)} $chapter:$verseNum"
+                        matches.add(
+                            RankedVerse(
+                                item = HistorialItem(ref, text, isFromSearch = true),
+                                score = score,
+                                bookIndex = bookIndex,
+                                chapter = chapterNumber,
+                                verse = verseNumber
+                            )
+                        )
                     }
                 }
             }
 
-            // For each word: find 1 verse per word
-            for (word in words) {
-                var found = false
-                val lowerWord = word.lowercase()
-                for (book in allBooks) {
-                    if (found) break
-                    val libroData = librosEnMemoria.getOrPut(book) {
-                        val json = context.assets.open("bible/$book.json").bufferedReader().use { it.readText() }
-                        Json.decodeFromString<Map<String, Map<String, String>>>(json)
-                    }
-                    for ((chapter, verses) in libroData) {
-                        if (found) break
-                        for ((verseNum, text) in verses) {
-                            if (text.lowercase().contains(lowerWord) && !found) {
-                                val ref = "${formatNombreLibro(book)} $chapter:$verseNum"
-                                results.add(HistorialItem(ref, text, isFromSearch = true))
-                                found = true
-                                break
-                            }
-                        }
-                    }
-                }
-            }
-            results
+            matches.sortedWith(
+                compareByDescending<RankedVerse> { it.score }
+                    .thenBy { it.bookIndex }
+                    .thenBy { it.chapter }
+                    .thenBy { it.verse }
+            ).take(10).map { it.item }
         }
     }
 
@@ -522,8 +609,10 @@ fun BuscadorVersiculo(buscadorVM: BuscadorViewModel = viewModel()) {
                                 focusManager.clearFocus()
                                 coroutineScope.launch {
                                     try {
+                                        apiError = ""
                                         val resultados = buscarLibreLocal(busquedaLibre)
-                                        resultados.forEach { buscadorVM.añadir(it) }
+                                        buscadorVM.reemplazarResultadosBusqueda(resultados)
+                                        totalResultadosBusqueda = resultados.size
                                         if (resultados.isEmpty()) {
                                             apiError = "No se encontraron resultados para \"$busquedaLibre\""
                                         }
@@ -552,7 +641,15 @@ fun BuscadorVersiculo(buscadorVM: BuscadorViewModel = viewModel()) {
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.padding(bottom = 8.dp)
                 )
-                historialBusqueda.take(50).forEach { item ->
+                if (totalResultadosBusqueda > 0) {
+                    Text(
+                        text = "Top $totalResultadosBusqueda resultados de mayor coincidencia",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                }
+
+                historialBusqueda.take(10).forEach { item ->
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -828,6 +925,15 @@ class BuscadorViewModel : ViewModel() {
     fun añadir(hist: HistorialItem) {
         if (_historial.none { it.referencia == hist.referencia }) {
             _historial.add(0, hist)
+        }
+    }
+
+    fun reemplazarResultadosBusqueda(resultados: List<HistorialItem>) {
+        _historial.removeAll { it.isFromSearch }
+        resultados.asReversed().forEach { resultado ->
+            if (_historial.none { it.referencia == resultado.referencia }) {
+                _historial.add(0, resultado)
+            }
         }
     }
 
